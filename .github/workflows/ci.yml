@@ -40,6 +40,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # Windows defaults to PowerShell, which splits "-coverprofile=coverage.out"
+        # into two arguments. Use bash everywhere for consistent parsing.
+        shell: bash
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
