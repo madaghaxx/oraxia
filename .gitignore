@@ -26,3 +26,8 @@ secret.txt
 ehthumbs.db
 Thumbs.db
 release
+
+# Build output
+/oraxia
+/oraxia.exe
+/dist/

@@ -1,113 +1,152 @@
+// Oraxia is a deterministic password generator: the same word and secret
+// always produce the same password.
 package main
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
-	"strings"
-	"syscall"
+	"runtime/debug"
 
-	"github.com/zalando/go-keyring"
-	"golang.org/x/term"
+	"github.com/atotto/clipboard"
 )
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+// deps holds everything run needs from the outside world, so tests can
+// replace it.
+type deps struct {
+	store         SecretStore
+	prompt        PromptFunc
+	copy          func(string) error
+	migrationPath string
+}
 
 func main() {
-	setFlag := flag.Bool("set", false, "Prompt to set or change the stored secret and exit")
-	flag.Parse()
-
-	if *setFlag {
-		if err := setSecretInteractive(); err != nil {
-			fmt.Println("Failed to set secret:", err)
-			os.Exit(1)
-		}
-		fmt.Println("Secret saved to keyring.")
-		return
-	}
-
-	if flag.NArg() != 1 {
-		fmt.Println("Usage: oraxia [--set] <word>")
-		fmt.Println("Generates a secure password based on the provided word.")
-		fmt.Println("On first run the program will ask for a secret and store it securely in the OS keyring.")
-		os.Exit(1)
-	}
-	secret, err := getSecret()
-	if err != nil {
-		fmt.Println("Error obtaining secret:", err)
-		os.Exit(1)
-	}
-
-	// Use the single input word
-	input := flag.Arg(0)
-
-	// Compute HMAC-SHA256
-	h := hmac.New(sha256.New, secret)
-	h.Write([]byte(input))
-	hash := h.Sum(nil)
-
-	// Take first 16 bytes for 128-bit security (shorter password)
-	shortHash := hash[:16]
-
-	// Encode to base64 for a printable password
-	password := base64.StdEncoding.EncodeToString(shortHash)
-
-	fmt.Println(password)
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, deps{
+		store:         keyringStore{},
+		prompt:        terminalPrompt,
+		copy:          clipboard.WriteAll,
+		migrationPath: legacySecretFile,
+	}))
 }
 
-const (
-	service = "oraxia"
-	user    = "default"
-)
+func run(args []string, stdout, stderr io.Writer, d deps) int {
+	fs := flag.NewFlagSet("oraxia", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	setFlag := fs.Bool("set", false, "prompt to set or change the stored secret and exit")
+	versionFlag := fs.Bool("version", false, "print the version and exit")
+	copyFlag := fs.Bool("copy", false, "copy the password to the clipboard instead of printing it")
+	mode := fs.String("mode", ModeLegacy, "password style: legacy, alnum or symbols")
+	length := fs.Int("length", 0, fmt.Sprintf("password length for alnum/symbols (%d-%d, default %d)", MinLength, MaxLength, DefaultLength))
+	fs.Usage = func() { usage(stderr, fs) }
 
-func getSecret() ([]byte, error) {
-	s, err := keyring.Get(service, user)
-	if err == nil && strings.TrimSpace(s) != "" {
-		return []byte(strings.TrimSpace(s)), nil
+	words, err := parseInterspersed(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
 	}
-
-	if _, statErr := os.Stat("secret.txt"); statErr == nil {
-		b, err := os.ReadFile("secret.txt")
-		if err == nil {
-			secret := strings.TrimSpace(string(b))
-			if secret != "" {
-				_ = keyring.Set(service, user, secret)
-				_ = os.Remove("secret.txt")
-				return []byte(secret), nil
-			}
-		}
-	}
-
-	fmt.Print("Enter secret: ")
-	byteSecret, err := term.ReadPassword(int(syscall.Stdin))
-	fmt.Println()
 	if err != nil {
-		return nil, err
+		return 2
 	}
-	secret := strings.TrimSpace(string(byteSecret))
-	if secret == "" {
-		return nil, fmt.Errorf("empty secret")
+
+	switch {
+	case *versionFlag:
+		fmt.Fprintln(stdout, "oraxia", versionString())
+		return 0
+
+	case *setFlag:
+		if len(words) != 0 {
+			fmt.Fprintln(stderr, "--set does not take a word")
+			return 2
+		}
+		if err := setSecret(d.store, d.prompt); err != nil {
+			fmt.Fprintln(stderr, "Failed to set secret:", err)
+			return 1
+		}
+		fmt.Fprintln(stderr, "Secret saved to keyring.")
+		return 0
 	}
-	if err := keyring.Set(service, user, secret); err != nil {
-		return nil, err
+
+	if len(words) != 1 {
+		fs.Usage()
+		return 2
 	}
-	return []byte(secret), nil
+
+	// Validate flags before touching the keyring or prompting.
+	if _, err := DeriveMode(nil, "", *mode, *length); err != nil {
+		fmt.Fprintln(stderr, "Error:", err)
+		return 2
+	}
+
+	secret, err := getSecret(d.store, d.prompt, d.migrationPath)
+	if err != nil {
+		fmt.Fprintln(stderr, "Error obtaining secret:", err)
+		return 1
+	}
+
+	password, err := DeriveMode(secret, words[0], *mode, *length)
+	if err != nil {
+		fmt.Fprintln(stderr, "Error:", err)
+		return 1
+	}
+
+	if *copyFlag {
+		if err := d.copy(password); err != nil {
+			fmt.Fprintln(stderr, "Failed to copy to clipboard:", err)
+			fmt.Fprintln(stderr, "On Linux, install xclip, xsel or wl-clipboard.")
+			return 1
+		}
+		fmt.Fprintln(stderr, "Password copied to clipboard.")
+		return 0
+	}
+
+	fmt.Fprintln(stdout, password)
+	return 0
 }
 
-func setSecretInteractive() error {
-	fmt.Print("Enter new secret: ")
-	byteSecret, err := term.ReadPassword(int(syscall.Stdin))
-	fmt.Println()
-	if err != nil {
-		return err
+// parseInterspersed parses flags that may appear before or after the word
+// (e.g. "oraxia github --copy"). Everything after "--" is taken literally.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var words, rest []string
+	for i, a := range args {
+		if a == "--" {
+			args, rest = args[:i], args[i+1:]
+			break
+		}
 	}
-	secret := strings.TrimSpace(string(byteSecret))
-	if secret == "" {
-		return fmt.Errorf("empty secret")
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		words = append(words, fs.Arg(0))
+		args = fs.Args()[1:]
 	}
-	if err := keyring.Set(service, user, secret); err != nil {
-		return err
+	return append(words, rest...), nil
+}
+
+func usage(w io.Writer, fs *flag.FlagSet) {
+	fmt.Fprintln(w, "Usage: oraxia [flags] <word>")
+	fmt.Fprintln(w, "       oraxia --set")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Generates a deterministic password from <word> and your secret.")
+	fmt.Fprintln(w, "On first run the secret is requested and stored in the OS keyring.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Flags:")
+	fs.PrintDefaults()
+}
+
+func versionString() string {
+	if version != "dev" {
+		return version
 	}
-	return nil
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
 }
