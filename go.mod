@@ -4,7 +4,7 @@ go 1.26.1
 
 require (
 	github.com/atotto/clipboard v0.1.4
-	github.com/zalando/go-keyring v0.2.8
+	github.com/zalando/go-keyring v0.2.9
 	golang.org/x/term v0.44.0
 )
 
